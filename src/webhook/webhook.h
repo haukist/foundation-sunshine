@@ -210,6 +210,7 @@ namespace webhook {
     };
 
     bool parse_url(const std::string &url, parsed_url_t &parsed);
+    bool is_allowed_address(const std::string &address);
     std::string sanitize_header_value(const std::string &value);
     long timeout_seconds(std::chrono::milliseconds timeout) noexcept;
     bool is_success_status(int status) noexcept;

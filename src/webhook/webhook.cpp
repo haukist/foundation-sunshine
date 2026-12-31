@@ -6,6 +6,7 @@
 #include "webhook.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bitset>
 #include <cctype>
@@ -25,11 +26,13 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 
 #include "src/http/client.h"
 #include <boost/asio/executor_work_guard.hpp>
+#include <boost/asio/ip/address.hpp>
 #include <boost/asio/post.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <curl/curl.h>
@@ -106,6 +109,213 @@ namespace webhook {
     }
 
     bool
+    is_blocked_ipv4(std::uint32_t ip) noexcept {
+      // Allow loopback and RFC1918 LAN addresses so self-hosted notification
+      // relays (and local transport regression tests) continue to work. Block
+      // unspecified, link-local (including cloud IMDS), Alibaba Cloud IMDS,
+      // multicast, and reserved/broadcast ranges.
+      return (ip & 0xFF000000U) == 0x00000000U ||  // 0.0.0.0/8 (unspecified / "this network")
+             (ip & 0xFFFF0000U) == 0xA9FE0000U ||  // 169.254.0.0/16 (link-local & cloud metadata)
+             ip == 0x646464C8U ||  // 100.100.100.200 (Alibaba Cloud metadata)
+             (ip & 0xF0000000U) == 0xE0000000U ||  // 224.0.0.0/4 (multicast)
+             (ip & 0xF0000000U) == 0xF0000000U;  // 240.0.0.0/4 (reserved & broadcast)
+    }
+
+    std::uint32_t
+    ipv4_from_bytes(const std::array<unsigned char, 16> &bytes, std::size_t offset) noexcept {
+      return (static_cast<std::uint32_t>(bytes[offset]) << 24) |
+             (static_cast<std::uint32_t>(bytes[offset + 1]) << 16) |
+             (static_cast<std::uint32_t>(bytes[offset + 2]) << 8) |
+             static_cast<std::uint32_t>(bytes[offset + 3]);
+    }
+
+    bool
+    is_blocked_ipv6(const std::array<unsigned char, 16> &bytes) noexcept {
+      const bool all_zero_prefix_8 = std::all_of(bytes.begin(), bytes.begin() + 8, [](unsigned char b) {
+        return b == 0;
+      });
+      const bool all_zero_prefix_10 = all_zero_prefix_8 && bytes[8] == 0 && bytes[9] == 0;
+      const bool all_zero_prefix_12 = all_zero_prefix_10 && bytes[10] == 0 && bytes[11] == 0;
+
+      // Unspecified (::)
+      if (all_zero_prefix_12 && bytes[12] == 0 && bytes[13] == 0 && bytes[14] == 0 && bytes[15] == 0) {
+        return true;
+      }
+      // Link-local (fe80::/10)
+      if (bytes[0] == 0xFE && (bytes[1] & 0xC0U) == 0x80U) {
+        return true;
+      }
+      // Multicast (ff00::/8)
+      if (bytes[0] == 0xFF) {
+        return true;
+      }
+      // AWS EC2 IPv6 metadata (fd00:ec2::254)
+      constexpr std::array<unsigned char, 16> AWS_IMDS_V6 {
+        0xFD, 0x00, 0x0E, 0xC2, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x54
+      };
+      if (bytes == AWS_IMDS_V6) {
+        return true;
+      }
+      // IPv4-mapped IPv6 (::ffff:0:0/96)
+      if (all_zero_prefix_10 && bytes[10] == 0xFF && bytes[11] == 0xFF) {
+        return is_blocked_ipv4(ipv4_from_bytes(bytes, 12));
+      }
+      // IPv4-translated IPv6 (::ffff:0:0:0/96)
+      if (all_zero_prefix_8 && bytes[8] == 0xFF && bytes[9] == 0xFF && bytes[10] == 0 && bytes[11] == 0) {
+        return is_blocked_ipv4(ipv4_from_bytes(bytes, 12));
+      }
+      // IPv4-compatible IPv6 (::/96, excluding ::1 loopback)
+      if (all_zero_prefix_12 && !(bytes[12] == 0 && bytes[13] == 0 && bytes[14] == 0 && bytes[15] == 1)) {
+        return is_blocked_ipv4(ipv4_from_bytes(bytes, 12));
+      }
+      // NAT64 well-known prefix (64:ff9b::/96) and local-use prefix (64:ff9b:1::/48)
+      if (bytes[0] == 0x00 && bytes[1] == 0x64 && bytes[2] == 0xFF && bytes[3] == 0x9B) {
+        const bool well_known = bytes[4] == 0 && bytes[5] == 0 && bytes[6] == 0 && bytes[7] == 0 &&
+                                bytes[8] == 0 && bytes[9] == 0 && bytes[10] == 0 && bytes[11] == 0;
+        const bool local_use = bytes[4] == 0x00 && bytes[5] == 0x01;
+        if (well_known || local_use) {
+          return is_blocked_ipv4(ipv4_from_bytes(bytes, 12));
+        }
+      }
+      // 6to4 (2002::/16)
+      if (bytes[0] == 0x20 && bytes[1] == 0x02) {
+        return is_blocked_ipv4(ipv4_from_bytes(bytes, 2));
+      }
+      // Teredo (2001:0000::/32): client IPv4 is bitwise-inverted in bytes 12..15.
+      if (bytes[0] == 0x20 && bytes[1] == 0x01 && bytes[2] == 0x00 && bytes[3] == 0x00) {
+        return is_blocked_ipv4(~ipv4_from_bytes(bytes, 12));
+      }
+      return false;
+    }
+
+    bool
+    is_allowed_webhook_address(const boost::asio::ip::address &address) noexcept {
+      if (address.is_v4()) {
+        return !is_blocked_ipv4(address.to_v4().to_uint());
+      }
+      if (address.is_v6()) {
+        return !is_blocked_ipv6(address.to_v6().to_bytes());
+      }
+      return false;
+    }
+
+    std::optional<std::uint32_t>
+    parse_ipv4_aton(std::string_view host) noexcept {
+      if (host.empty()) {
+        return std::nullopt;
+      }
+      std::array<std::uint64_t, 4> parts {};
+      std::size_t count = 0;
+      std::size_t pos = 0;
+      while (pos <= host.size()) {
+        if (count >= parts.size()) {
+          return std::nullopt;
+        }
+        const auto dot = host.find('.', pos);
+        const auto part = host.substr(pos, dot == std::string_view::npos ? std::string_view::npos : dot - pos);
+        if (part.empty()) {
+          return std::nullopt;
+        }
+        int base = 10;
+        std::size_t start = 0;
+        if (part.size() >= 2 && part[0] == '0' && (part[1] == 'x' || part[1] == 'X')) {
+          base = 16;
+          start = 2;
+          if (start == part.size()) {
+            return std::nullopt;
+          }
+        }
+        else if (part.size() >= 2 && part[0] == '0') {
+          base = 8;
+          start = 1;
+        }
+        std::uint64_t value = 0;
+        for (std::size_t idx = start; idx < part.size(); ++idx) {
+          const unsigned char c = static_cast<unsigned char>(part[idx]);
+          int digit = -1;
+          if (c >= '0' && c <= '9') {
+            digit = c - '0';
+          }
+          else if (base == 16 && c >= 'a' && c <= 'f') {
+            digit = 10 + (c - 'a');
+          }
+          else if (base == 16 && c >= 'A' && c <= 'F') {
+            digit = 10 + (c - 'A');
+          }
+          if (digit < 0 || digit >= base) {
+            return std::nullopt;
+          }
+          value = value * static_cast<std::uint64_t>(base) + static_cast<std::uint64_t>(digit);
+          if (value > 0xFFFFFFFFULL) {
+            return std::nullopt;
+          }
+        }
+        parts[count++] = value;
+        if (dot == std::string_view::npos) {
+          break;
+        }
+        if (dot + 1 == host.size()) {
+          return std::nullopt;
+        }
+        pos = dot + 1;
+      }
+
+      switch (count) {
+        case 1:
+          return static_cast<std::uint32_t>(parts[0]);
+        case 2:
+          if (parts[0] > 0xFFULL || parts[1] > 0xFFFFFFULL) {
+            return std::nullopt;
+          }
+          return static_cast<std::uint32_t>((parts[0] << 24) | parts[1]);
+        case 3:
+          if (parts[0] > 0xFFULL || parts[1] > 0xFFULL || parts[2] > 0xFFFFULL) {
+            return std::nullopt;
+          }
+          return static_cast<std::uint32_t>((parts[0] << 24) | (parts[1] << 16) | parts[2]);
+        case 4:
+          if (parts[0] > 0xFFULL || parts[1] > 0xFFULL || parts[2] > 0xFFULL || parts[3] > 0xFFULL) {
+            return std::nullopt;
+          }
+          return static_cast<std::uint32_t>((parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3]);
+        default:
+          return std::nullopt;
+      }
+    }
+
+    bool
+    is_blocked_webhook_host(std::string_view raw_host) {
+      std::string host(raw_host);
+      if (host.size() >= 2 && host.front() == '[' && host.back() == ']') {
+        host = host.substr(1, host.size() - 2);
+      }
+      if (const auto zone = host.find('%'); zone != std::string::npos) {
+        host.erase(zone);
+      }
+      while (!host.empty() && host.back() == '.') {
+        host.pop_back();
+      }
+      if (host.empty()) {
+        return true;
+      }
+      std::transform(host.begin(), host.end(), host.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+      });
+      if (host == "metadata.google.internal"sv || host == "metadata.goog"sv) {
+        return true;
+      }
+      if (const auto ipv4 = parse_ipv4_aton(host)) {
+        return is_blocked_ipv4(*ipv4);
+      }
+      boost::system::error_code ec;
+      const auto address = boost::asio::ip::make_address(host, ec);
+      if (!ec) {
+        return !is_allowed_webhook_address(address);
+      }
+      return false;
+    }
+
+    bool
     parse_webhook_url(const std::string &value, parsed_url_t &parsed) {
       if (value.empty() ||
           value.size() > MAX_URL_SIZE ||
@@ -154,6 +364,10 @@ namespace webhook {
       // Credentials in a Webhook URL can leak through error paths and are not
       // needed because the existing configuration has no userinfo contract.
       if (has_url_part(url.get(), CURLUPART_USER) || has_url_part(url.get(), CURLUPART_PASSWORD)) {
+        return false;
+      }
+
+      if (is_blocked_webhook_host(host)) {
         return false;
       }
 
@@ -634,6 +848,7 @@ namespace webhook {
         client->config.timeout_connect = seconds;
         client->config.max_response_streambuf_size = MAX_RESPONSE_BYTES;
         client->config.headers_only = true;
+        client->config.allow_address = is_allowed_webhook_address;
 
         const int attempt = delivery->attempt;
         const std::string id = delivery->id;
@@ -653,10 +868,11 @@ namespace webhook {
 
         using response_t = typename Client::Response;
         std::function<void(std::shared_ptr<response_t>, const web::error_code &)> callback =
-          [this, id, attempt, client](std::shared_ptr<response_t> response, const web::error_code &) noexcept {
+          [this, id, attempt, client](std::shared_ptr<response_t> response, const web::error_code &ec) noexcept {
             try {
               const int status = response ? parse_status_code(response->status_code) : 0;
               const auto retry_after = response ? parse_retry_after(response->header) : std::optional<std::chrono::seconds> {};
+              const bool address_blocked = status == 0 && ec == boost::system::errc::permission_denied;
               // Only status and headers are part of the Webhook contract. Stop
               // after the first callback so oversized or streaming bodies
               // cannot continue consuming resources after this attempt ends.
@@ -665,7 +881,7 @@ namespace webhook {
               // accepted and processed the request far enough for HTTP policy
               // to decide the result. A later body/read error must not turn a
               // 2xx into a retry and create avoidable duplicate deliveries.
-              complete_attempt_on_io(id, attempt, status == 0, status, retry_after);
+              complete_attempt_on_io(id, attempt, status == 0, status, retry_after, !address_blocked);
             }
             catch (const std::exception &) {
               BOOST_LOG(error) << "Webhook response handler failed"sv;
@@ -709,7 +925,7 @@ namespace webhook {
       }
 
       void
-      complete_attempt_on_io(const std::string &id, int attempt, bool transport_error, int status, std::optional<std::chrono::seconds> retry_after) noexcept {
+      complete_attempt_on_io(const std::string &id, int attempt, bool transport_error, int status, std::optional<std::chrono::seconds> retry_after, bool allow_retry = true) noexcept {
         const auto it = active_.find(id);
         if (it == active_.end() || it->second.attempt != attempt) {
           return;
@@ -722,11 +938,11 @@ namespace webhook {
         }
         auto delivery = std::move(it->second.delivery);
         active_.erase(it);
-        handle_attempt_result(delivery, transport_error, status, retry_after);
+        handle_attempt_result(delivery, transport_error, status, retry_after, allow_retry);
       }
 
       void
-      handle_attempt_result(const std::shared_ptr<delivery_t> &delivery, bool transport_error, int status, std::optional<std::chrono::seconds> retry_after) noexcept {
+      handle_attempt_result(const std::shared_ptr<delivery_t> &delivery, bool transport_error, int status, std::optional<std::chrono::seconds> retry_after, bool allow_retry = true) noexcept {
         const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
           std::chrono::steady_clock::now() - delivery->accepted_at);
 
@@ -738,7 +954,7 @@ namespace webhook {
           return;
         }
 
-        const bool retryable = transport_error || is_retryable_status(status);
+        const bool retryable = allow_retry && (transport_error || is_retryable_status(status));
         if (retryable && delivery->attempt < delivery->max_attempts && !stopping_) {
           if (status != 429 && status != 503) {
             retry_after.reset();
@@ -1332,6 +1548,13 @@ namespace webhook {
       parsed.server = std::move(internal.server);
       parsed.target = std::move(internal.target);
       return true;
+    }
+
+    bool
+    is_allowed_address(const std::string &address) {
+      boost::system::error_code ec;
+      const auto parsed = boost::asio::ip::make_address(address, ec);
+      return !ec && is_allowed_webhook_address(parsed);
     }
 
     std::string

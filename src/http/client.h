@@ -5,6 +5,7 @@
 #pragma once
 #include "types.h"
 #include <boost/asio/io_context.hpp>
+#include <boost/asio/ip/address.hpp>
 #include <boost/system/system_error.hpp>
 #include <cstdint>
 #include <functional>
@@ -23,6 +24,9 @@ namespace web {
     // Webhook delivery depends only on the final status and headers. It must
     // not wait for a streaming/oversized response body or replay a POST.
     bool headers_only = false;
+    // Optional filter evaluated for every resolved endpoint address before a socket is opened or connected.
+    // Returning false rejects the endpoint. Empty (the default): all resolved addresses are allowed.
+    std::function<bool(const boost::asio::ip::address &address)> allow_address;
     // Called with the address family (4 or 6) and the native socket handle of every socket after it is opened and before it connects; the network check
     // uses it to pin its requests to the physical adapter. Empty (the default): the socket connects as the system routes it.
     std::function<void(int family, std::uintptr_t native_handle)> on_socket_open;
