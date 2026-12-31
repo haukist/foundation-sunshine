@@ -158,11 +158,30 @@ namespace web::detail {
       resolver.async_resolve(owner->host, owner->port, [self](error_code ec, auto endpoints) {
         if (self->completed) return;
         if (ec) return self->finish(ec);
-        if (self->config.on_socket_open) {
-          // The caller wants each socket before it connects (to pin it to an adapter): open it here, one endpoint at a time.
+        if (self->config.on_socket_open || self->config.allow_address) {
+          // The caller wants to inspect or pin each endpoint before it connects: open it here, one endpoint at a time.
           auto list = std::make_shared<std::vector<tcp::endpoint>>();
-          for (const auto &entry : endpoints) list->push_back(entry.endpoint());
-          if (list->empty()) return self->finish(net::error::host_not_found);
+          bool rejected = false;
+          for (const auto &entry : endpoints) {
+            const auto endpoint = entry.endpoint();
+            if (self->config.allow_address) {
+              bool allowed = false;
+              try {
+                allowed = self->config.allow_address(endpoint.address());
+              }
+              catch (...) {
+                allowed = false;
+              }
+              if (!allowed) {
+                rejected = true;
+                continue;
+              }
+            }
+            list->push_back(endpoint);
+          }
+          if (list->empty()) {
+            return self->finish(rejected ? make_error_code(boost::system::errc::permission_denied) : net::error::host_not_found);
+          }
           return self->connect_endpoint(std::move(list), 0);
         }
         beast::get_lowest_layer(self->stream).async_connect(endpoints, [self](error_code ec, auto) {
@@ -182,11 +201,13 @@ namespace web::detail {
       lowest.socket().close(ec);
       lowest.socket().open(endpoint.protocol(), ec);
       if (!ec) {
-        try {
-          config.on_socket_open(endpoint.protocol() == tcp::v6() ? 6 : 4, static_cast<std::uintptr_t>(lowest.socket().native_handle()));
-        }
-        catch (...) {
-          // a hook that fails leaves the socket as it is
+        if (config.on_socket_open) {
+          try {
+            config.on_socket_open(endpoint.protocol() == tcp::v6() ? 6 : 4, static_cast<std::uintptr_t>(lowest.socket().native_handle()));
+          }
+          catch (...) {
+            // a hook that fails leaves the socket as it is
+          }
         }
         // the hook may have stopped the client: nothing is connected for a request that has ended or was cancelled
         if (completed) return;

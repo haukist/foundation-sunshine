@@ -353,6 +353,60 @@ TEST_F(WebhookTest, UrlParserRejectsUnsupportedOrCredentialedUrls) {
   EXPECT_FALSE(webhook::test_support::parse_url(embedded_nul, parsed));
 }
 
+TEST_F(WebhookTest, UrlParserBlocksLinkLocalMetadataAndReservedAddresses) {
+  webhook::test_support::parsed_url_t parsed;
+  // Cloud metadata and link-local (including alternate IPv4/IPv6 encodings)
+  EXPECT_FALSE(webhook::test_support::parse_url("http://169.254.169.254/latest/meta-data/", parsed));
+  EXPECT_FALSE(webhook::test_support::parse_url("http://169.254.170.2/v2/credentials", parsed));
+  EXPECT_FALSE(webhook::test_support::parse_url("http://169.254.169.254./", parsed));
+  EXPECT_FALSE(webhook::test_support::parse_url("http://2852039166/", parsed));
+  EXPECT_FALSE(webhook::test_support::parse_url("http://0xa9fea9fe/", parsed));
+  EXPECT_FALSE(webhook::test_support::parse_url("http://0251.0376.0251.0376/", parsed));
+  EXPECT_FALSE(webhook::test_support::parse_url("http://169.254.43518/", parsed));
+  EXPECT_FALSE(webhook::test_support::parse_url("http://100.100.100.200/latest/meta-data/", parsed));
+  EXPECT_FALSE(webhook::test_support::parse_url("http://[fd00:ec2::254]/latest/meta-data/", parsed));
+  EXPECT_FALSE(webhook::test_support::parse_url("http://[fe80::1]/hook", parsed));
+  EXPECT_FALSE(webhook::test_support::parse_url("http://[fe80::1%25eth0]/hook", parsed));
+  EXPECT_FALSE(webhook::test_support::parse_url("http://[::ffff:169.254.169.254]/", parsed));
+  EXPECT_FALSE(webhook::test_support::parse_url("http://[::ffff:a9fe:a9fe]/", parsed));
+  EXPECT_FALSE(webhook::test_support::parse_url("http://[::169.254.169.254]/", parsed));
+  EXPECT_FALSE(webhook::test_support::parse_url("http://[64:ff9b::169.254.169.254]/", parsed));
+  EXPECT_FALSE(webhook::test_support::parse_url("http://[64:ff9b:1::169.254.169.254]/", parsed));
+  EXPECT_FALSE(webhook::test_support::parse_url("http://[2002:a9fe:a9fe::]/", parsed));
+  EXPECT_FALSE(webhook::test_support::parse_url("http://metadata.google.internal/computeMetadata/v1/", parsed));
+  EXPECT_FALSE(webhook::test_support::parse_url("http://METADATA.GOOG./", parsed));
+  // Unspecified, multicast, reserved, broadcast
+  EXPECT_FALSE(webhook::test_support::parse_url("http://0.0.0.0:8080/hook", parsed));
+  EXPECT_FALSE(webhook::test_support::parse_url("http://0/hook", parsed));
+  EXPECT_FALSE(webhook::test_support::parse_url("http://[::]/hook", parsed));
+  EXPECT_FALSE(webhook::test_support::parse_url("http://224.0.0.1/hook", parsed));
+  EXPECT_FALSE(webhook::test_support::parse_url("http://255.255.255.255/hook", parsed));
+  EXPECT_FALSE(webhook::test_support::parse_url("http://[ff02::1]/hook", parsed));
+
+  // Self-hosted LAN and loopback webhook relays remain permitted
+  EXPECT_TRUE(webhook::test_support::parse_url("http://127.0.0.1:8080/hook", parsed));
+  EXPECT_TRUE(webhook::test_support::parse_url("https://localhost:8443/hook", parsed));
+  EXPECT_TRUE(webhook::test_support::parse_url("http://192.168.1.50:3000/hook", parsed));
+  EXPECT_TRUE(webhook::test_support::parse_url("http://[::1]:8080/hook", parsed));
+}
+
+TEST_F(WebhookTest, AllowedAddressMatchesWebhookPolicy) {
+  EXPECT_FALSE(webhook::test_support::is_allowed_address("169.254.169.254"));
+  EXPECT_FALSE(webhook::test_support::is_allowed_address("100.100.100.200"));
+  EXPECT_FALSE(webhook::test_support::is_allowed_address("0.0.0.0"));
+  EXPECT_FALSE(webhook::test_support::is_allowed_address("::"));
+  EXPECT_FALSE(webhook::test_support::is_allowed_address("fe80::1"));
+  EXPECT_FALSE(webhook::test_support::is_allowed_address("fd00:ec2::254"));
+  EXPECT_FALSE(webhook::test_support::is_allowed_address("::ffff:169.254.169.254"));
+  EXPECT_FALSE(webhook::test_support::is_allowed_address("64:ff9b::169.254.169.254"));
+  EXPECT_FALSE(webhook::test_support::is_allowed_address("2001:0000:4136:e378:8000:63bf:5601:5601"));
+
+  EXPECT_TRUE(webhook::test_support::is_allowed_address("127.0.0.1"));
+  EXPECT_TRUE(webhook::test_support::is_allowed_address("::1"));
+  EXPECT_TRUE(webhook::test_support::is_allowed_address("192.168.1.10"));
+  EXPECT_TRUE(webhook::test_support::is_allowed_address("93.184.216.34"));
+}
+
 TEST_F(WebhookTest, DynamicHeaderValuesCannotInjectAnotherHeader) {
   EXPECT_EQ(
     webhook::test_support::sanitize_header_value("host\r\nInjected: yes\t"),
