@@ -2,6 +2,7 @@
  * @file src/platform/windows/misc.cpp
  * @brief Miscellaneous definitions for Windows.
  */
+#include <algorithm>
 #include <csignal>
 #include <cstdint>
 #include <filesystem>
@@ -9,6 +10,8 @@
 #include <limits>
 #include <set>
 #include <sstream>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 #include <atomic>
@@ -982,6 +985,96 @@ namespace platf {
     return escaped_arg;
   }
 
+  namespace {
+    bool
+    is_untrusted_client_env_var(std::string_view name) {
+      return boost::iequals(name, "SUNSHINE_CLIENT_NAME") ||
+             boost::iequals(name, "SUNSHINE_CLIENT_UNIQUE_ID") ||
+             boost::iequals(name, "SUNSHINE_CLIENT_DISPLAY_NAME") ||
+             boost::iequals(name, "SUNSHINE_CLIENT_AUDIO_SURROUND_PARAMS");
+    }
+
+    std::string
+    sanitize_untrusted_client_cmd_value(std::string_view value, bool quote_follows) {
+      std::string sanitized;
+      sanitized.reserve(value.size());
+      for (const unsigned char c : value) {
+        // Strip control characters and command-interpreter metacharacters
+        // (cmd.exe, PowerShell, and quote/expansion breakers). Valid UTF-8
+        // multibyte sequences have bytes >= 0x80 and are preserved.
+        if (c < 0x20U || c == 0x7fU) {
+          continue;
+        }
+        switch (c) {
+          case '"':
+          case '\'':
+          case '&':
+          case '|':
+          case '<':
+          case '>':
+          case '(':
+          case ')':
+          case '^':
+          case '%':
+          case '!':
+          case ';':
+          case '`':
+          case '$':
+            continue;
+          default:
+            sanitized.push_back(static_cast<char>(c));
+            break;
+        }
+      }
+      // Prevent trailing backslashes from escaping a closing quote in CommandLineToArgvW.
+      if (quote_follows) {
+        while (!sanitized.empty() && sanitized.back() == '\\') {
+          sanitized.pop_back();
+        }
+      }
+      return sanitized;
+    }
+
+    std::string
+    format_untrusted_client_cmd_value(std::string_view value, bool in_quotes, bool quote_follows) {
+      std::string sanitized = sanitize_untrusted_client_cmd_value(value, quote_follows);
+      if (in_quotes) {
+        return sanitized;
+      }
+      const bool needs_quoting = sanitized.empty() ||
+                                 std::any_of(sanitized.begin(), sanitized.end(), [](unsigned char c) {
+                                   return c == ' ' || c == '\t';
+                                 });
+      if (!needs_quoting) {
+        return sanitized;
+      }
+      // A newly added closing quote must not be escaped by trailing backslashes.
+      while (!sanitized.empty() && sanitized.back() == '\\') {
+        sanitized.pop_back();
+      }
+      return '"' + sanitized + '"';
+    }
+
+    void
+    sanitize_untrusted_client_env(bp::environment &env) {
+      std::vector<std::pair<std::string, std::string>> updates;
+      for (const auto &entry : env) {
+        const std::string name = entry.get_name();
+        if (!is_untrusted_client_env_var(name)) {
+          continue;
+        }
+        const std::string raw = entry.to_string();
+        std::string sanitized = sanitize_untrusted_client_cmd_value(raw, false);
+        if (sanitized != raw) {
+          updates.emplace_back(name, std::move(sanitized));
+        }
+      }
+      for (const auto &[name, value] : updates) {
+        env[name].assign(value);
+      }
+    }
+  }  // namespace
+
   /**
    * @brief Expand environment variables in a command string using the provided environment.
    * @details This function manually expands %VAR% syntax using variables from the given
@@ -1001,6 +1094,7 @@ namespace platf {
     std::string result;
     result.reserve(cmd.size() * 2);  // Reserve extra space for potential expansion
 
+    bool in_quotes = false;
     size_t i = 0;
     while (i < cmd.size()) {
       if (cmd[i] == '%') {
@@ -1017,11 +1111,15 @@ namespace platf {
             continue;
           }
 
+          const bool untrusted = is_untrusted_client_env_var(var_name);
+          const bool quote_follows = end + 1 < cmd.size() && cmd[end + 1] == '"';
+
           // Look up the variable in the provided environment (case-insensitive)
           bool found = false;
           for (const auto &entry : env) {
             if (boost::iequals(entry.get_name(), var_name)) {
-              result += entry.to_string();
+              const std::string value = entry.to_string();
+              result += untrusted ? format_untrusted_client_cmd_value(value, in_quotes, quote_follows) : value;
               found = true;
               break;
             }
@@ -1039,7 +1137,8 @@ namespace platf {
           std::wstring sys_val_buf(32768, L'\0');
           DWORD sys_len = wide_name.empty() ? 0 : GetEnvironmentVariableW(wide_name.c_str(), sys_val_buf.data(), static_cast<DWORD>(sys_val_buf.size()));
           if (sys_len > 0 && sys_len < sys_val_buf.size()) {
-            result += to_utf8(std::wstring(sys_val_buf.data(), sys_len));
+            const std::string value = to_utf8(std::wstring(sys_val_buf.data(), sys_len));
+            result += untrusted ? format_untrusted_client_cmd_value(value, in_quotes, quote_follows) : value;
             i = end + 1;
             continue;
           }
@@ -1055,6 +1154,9 @@ namespace platf {
         }
       }
       else {
+        if (cmd[i] == '"') {
+          in_quotes = !in_quotes;
+        }
         result += cmd[i];
         i++;
       }
@@ -1510,6 +1612,9 @@ namespace platf {
         ec = std::make_error_code(std::errc::not_enough_memory);
         return bp::child();
       }
+      if (!exact) {
+        sanitize_untrusted_client_env(cloned_env);
+      }
 
       // Open the process as the current user account, elevation is handled in the token itself.
       ec = impersonate_current_user(user_token, [&]() {
@@ -1553,6 +1658,9 @@ namespace platf {
       if (!exact && !merge_user_environment_block(cloned_env, process_token)) {
         ec = std::make_error_code(std::errc::not_enough_memory);
         return bp::child();
+      }
+      if (!exact) {
+        sanitize_untrusted_client_env(cloned_env);
       }
 
       std::wstring env_block = create_environment_block(cloned_env);
